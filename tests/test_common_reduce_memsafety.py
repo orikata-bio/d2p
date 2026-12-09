@@ -1,30 +1,32 @@
-"""Regression for the shared CUDA reduction primitive ``block_reduce_sum``
-(``src/common/reduce.cuh``).
+"""Regression for block-wide shared-memory reduction primitives across CUDA backends
+(``src/common/reduce.cuh`` and operator-local ``block_reduce_sum*`` helpers).
 
 ``block_reduce_sum`` combines per-warp partial sums through a reused
 ``__shared__ float shared[32]`` scratch buffer. When a kernel calls it more than
 once in the same block, the next call's write to ``shared[]`` can race the previous
 call's read (write-after-read) unless a ``__syncthreads()`` separates them. The fix
-adds a trailing barrier inside ``block_reduce_sum`` so the buffer is free-on-return.
+places a trailing barrier inside every ``block_reduce_*`` primitive so the scratch
+buffer is free-on-return.
 
-The primitive is a device function with no Python binding, so it is exercised through
-the operators whose CUDA backward kernels issue back-to-back ``block_reduce_sum``
-calls:
+This regression exercises every operator whose CUDA backward / boundary-grad kernels
+issue back-to-back ``block_reduce_sum*`` calls:
 
-  * nw_affine — ``nw_affine_backward_diag_kernel`` (kernels.cu:429-430) and
-    ``nw_affine_boundary_gap_grad_kernel`` (kernels.cu:480-481)
-  * sw_affine — ``sw_affine_backward_diag_kernel`` (kernels.cu:457-458)
+  * nw_affine — ``nw_affine_backward_diag_kernel`` and
+    ``nw_affine_boundary_gap_grad_kernel`` (``common/reduce.cuh``)
+  * sw_affine — ``sw_affine_backward_diag_kernel`` (``common/reduce.cuh``)
+  * lev       — ``lev_backward_diag_kernel`` and ``lev_boundary_grad_kernel``
+    (``src/lev/kernels.cu``)
+  * osa       — ``osa_backward_diag_kernel`` and ``osa_boundary_grad_kernel``
+    (``src/osa/kernels.cu``)
+  * damerau   — ``damerau_backward_diag_kernel`` and ``damerau_boundary_grad_kernel``
+    (``src/damerau/kernels.cu``)
 
-All launch 256-thread (8-warp) blocks, so the reduction is genuinely multi-warp and
-the WAR is a cross-warp hazard. Both back-to-back pairs accumulate ``grad_open`` /
-``grad_ext``; a corrupted reduction overwrites a whole warp's partial sum, which
-shows up as (a) gap gradients that disagree with the race-free CPU backend, or
-(b) run-to-run drift on CUDA. Both are checked, on a large ragged (masked) batch that
-keeps every warp active so the race window is as wide as possible.
+All launch multi-warp blocks on ragged batches and compare (a) CUDA parameter
+gradients vs. the race-free CPU backend, and (b) run-to-run CUDA repeatability.
 
 Note: a green run does not by itself prove the race is gone — races are timing
 dependent. The authoritative proof is ``compute-sanitizer --tool racecheck`` (run
-separately); these tests are behavioral regression guards.
+on CUDA hardware); these tests are behavioral regression guards.
 """
 
 import pytest
@@ -108,6 +110,106 @@ def test_gap_grads_match_cpu_backend(op_name):
         f"{op_name} grad_ext CPU/CUDA mismatch: max diff = {_max_diff(grad_ext_cpu, grad_ext_cuda)}"
     assert torch.allclose(grad_T_cpu, grad_T_cuda.cpu(), rtol=1e-2, atol=2e-3), \
         f"{op_name} grad_T CPU/CUDA mismatch: max diff = {_max_diff(grad_T_cpu, grad_T_cuda)}"
+
+
+# Edit-distance operators whose CUDA backward & boundary kernels issue
+# back-to-back block_reduce_sum* calls across 3 or 4 parameter gradients.
+EDIT_WITH_GRADS = ("lev", "osa", "damerau")
+
+
+def _make_edit_batch():
+    """Ragged batch tailored for Levenshtein / OSA / Damerau back-to-back reductions."""
+    B, max_L1, max_L2 = 8, 36, 40
+    torch.manual_seed(20260708)
+    sub_costs = torch.rand(B, max_L1, max_L2) + 0.1
+    trans_mask = (torch.rand(B, max_L1, max_L2) < 0.35).float()
+    trans_mask[:, 0, :] = 0
+    trans_mask[:, :, 0] = 0
+    trans_src = torch.full((B, max_L1, max_L2, 2), -1, dtype=torch.int32)
+    for i in range(1, max_L1):
+        for j in range(1, max_L2):
+            if trans_mask[0, i, j] > 0:
+                trans_src[:, i, j, 0] = i - 1
+                trans_src[:, i, j, 1] = j - 1
+    lengths = torch.tensor(
+        [
+            [max_L1, max_L2],
+            [max_L1 - 6, max_L2 - 8],
+            [max_L1 - 18, max_L2 - 4],
+            [max_L1 - 3, max_L2 - 24],
+            [12, 9],
+            [max_L1, max_L2 - 1],
+            [max_L1 - 14, max_L2 - 14],
+            [5, 7],
+        ],
+        dtype=torch.int32,
+    )
+    return sub_costs, trans_mask, trans_src, lengths
+
+
+def _run_edit_with_grads(op_name, sub_costs, trans_mask, trans_src, lengths):
+    if op_name == "lev":
+        _, post, grad_ins, grad_del, grad_T = d2p.soft_levenshtein_with_grads(
+            sub_costs, 1.1, 0.9, TEMPERATURE, lengths
+        )
+        return {"post": post, "grad_ins": grad_ins, "grad_del": grad_del, "grad_T": grad_T}
+    if op_name == "osa":
+        _, post, grad_T, grad_ins, grad_del, grad_trans = d2p.soft_osa_with_grads(
+            sub_costs, trans_mask, 1.1, 0.9, 1.3, TEMPERATURE, lengths
+        )
+        return {
+            "post": post,
+            "grad_T": grad_T,
+            "grad_ins": grad_ins,
+            "grad_del": grad_del,
+            "grad_trans": grad_trans,
+        }
+    _, post, grad_T, grad_ins, grad_del, grad_trans = d2p.soft_damerau_with_grads(
+        sub_costs, trans_src, 1.1, 0.9, 1.3, TEMPERATURE, lengths
+    )
+    return {
+        "post": post,
+        "grad_T": grad_T,
+        "grad_ins": grad_ins,
+        "grad_del": grad_del,
+        "grad_trans": grad_trans,
+    }
+
+
+@pytest.mark.parametrize("op_name", EDIT_WITH_GRADS)
+def test_edit_grads_match_cpu_backend(op_name):
+    """CUDA edit-distance parameter grads must match the race-free CPU backend."""
+    sub_costs, trans_mask, trans_src, lengths = _make_edit_batch()
+    cpu_out = _run_edit_with_grads(op_name, sub_costs, trans_mask, trans_src, lengths)
+    cuda_out = _run_edit_with_grads(
+        op_name, sub_costs.cuda(), trans_mask.cuda(), trans_src.cuda(), lengths.cuda()
+    )
+
+    for key, expected in cpu_out.items():
+        actual = cuda_out[key].cpu()
+        rtol, atol = (1e-3, 1e-4) if key == "post" else (1e-2, 2e-3)
+        assert torch.allclose(expected, actual, rtol=rtol, atol=atol), \
+            f"{op_name} {key} CPU/CUDA mismatch: max diff = {_max_diff(expected, actual)}"
+
+
+@pytest.mark.parametrize("op_name", EDIT_WITH_GRADS)
+def test_edit_grads_repeatable_cuda(op_name):
+    """Repeated CUDA evaluations of edit-distance grads must remain deterministic."""
+    sub_costs, trans_mask, trans_src, lengths = _make_edit_batch()
+    sub_c, mask_c, src_c, len_c = (
+        sub_costs.cuda(),
+        trans_mask.cuda(),
+        trans_src.cuda(),
+        lengths.cuda(),
+    )
+    baseline = _run_edit_with_grads(op_name, sub_c, mask_c, src_c, len_c)
+    for run in range(1, 12):
+        current = _run_edit_with_grads(op_name, sub_c, mask_c, src_c, len_c)
+        for key, expected in baseline.items():
+            if key == "post":
+                continue
+            assert torch.allclose(expected, current[key]), \
+                f"{op_name} {key} run {run} drift: max diff = {_max_diff(expected, current[key])}"
 
 
 @pytest.mark.parametrize("op_name", list(AFFINE_WITH_GRADS))

@@ -104,6 +104,9 @@ float block_reduce_max(float v) {
     v = (threadIdx.x < num_warps) ? shared[lane] : NINF;
     if (wid == 0) v = warp_reduce_max(v);
 
+    // Barrier before returning so back-to-back reductions using shared[] cannot WAR-race.
+    __syncthreads();
+
     return v;
 }
 
@@ -120,6 +123,9 @@ float block_reduce_min(float v) {
     int num_warps = blockDim.x / WARP_SIZE;
     v = (threadIdx.x < num_warps) ? shared[lane] : PINF;
     if (wid == 0) v = warp_reduce_min(v);
+
+    // Barrier before returning so back-to-back reductions using shared[] cannot WAR-race.
+    __syncthreads();
 
     return v;
 }
