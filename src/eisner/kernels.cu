@@ -50,6 +50,8 @@ __device__ __forceinline__ T block_reduce_sum(T v) {
     int num_warps = (blockDim.x + WARP_SIZE - 1) / WARP_SIZE;
     v = (threadIdx.x < num_warps) ? shared[lane] : (T)0.0f;
     if (wid == 0) v = warp_reduce_sum(v);
+    // Barrier before returning so back-to-back calls cannot overwrite shared[] (WAR race).
+    __syncthreads();
     return v;
 }
 
